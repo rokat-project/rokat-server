@@ -174,7 +174,7 @@ public sealed partial class SfuSignalingGateway(
             await admissions.SynchronizePeerAsync(peer.Identity, peer.RoomName, peer.ConnectionId, handshake.Token)
                 .ConfigureAwait(false);
             await RelayControlsUntilClosedAsync(downstream, upstream, peer, permit, upstreamResponses.Reader,
-                upstreamReceiver, renewals, lifetime.Token).ConfigureAwait(false);
+                upstreamReceiver, renewals, scopes, lifetime.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
         {
@@ -344,9 +344,12 @@ public sealed partial class SfuSignalingGateway(
               control.Codec is not ("av1" or "h264"))) return null;
         if (control.SpatialLayer is { } spatial && (spatial is < 0 or > 2 ||
             control is not { Type: "subscribe", Source: "camera", Enabled: true })) return null;
+        Guid? previewId = control is { Type: "publish", Source: "screen", Enabled: true } &&
+                          control.ScreenPreviewId.ValueKind == JsonValueKind.String &&
+                          control.ScreenPreviewId.TryGetGuid(out var id) && id != Guid.Empty ? id : null;
         return new MediaControl(control.Type, control.Source, control.Enabled, control.Slot, control.Identity,
             control.Width, control.Height, control.FramesPerSecond, control.TargetBitrateKbps, control.SpatialLayer,
-            control.Codec);
+            control.Codec, previewId);
     }
 
     private static bool IsSuccess(byte[] response)
@@ -400,14 +403,19 @@ public sealed partial class SfuSignalingGateway(
 
     private sealed record ControlCommand(string Type, string Source, bool? Enabled, int? Slot = null,
         string? Identity = null, int? Width = null, int? Height = null, int? FramesPerSecond = null,
-        int? TargetBitrateKbps = null, long? Epoch = null, int? SpatialLayer = null, string? Codec = null);
+        int? TargetBitrateKbps = null, long? Epoch = null, int? SpatialLayer = null, string? Codec = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)] JsonElement ScreenPreviewId = default);
     private sealed record ControlResponse(string Type, int? Slot = null, string? Source = null, bool? Enabled = null,
         string? Error = null);
     private sealed record MediaControl(string Type, string Source, bool? Enabled, int? Slot, string? Identity,
-        int? Width, int? Height, int? FramesPerSecond, int? TargetBitrateKbps, int? SpatialLayer, string? Codec);
+        int? Width, int? Height, int? FramesPerSecond, int? TargetBitrateKbps, int? SpatialLayer, string? Codec,
+        Guid? ScreenPreviewId);
     private sealed record Roster(string Type, IReadOnlyList<RosterTrack> Tracks);
     private sealed record RosterTrack(int Slot, string Identity, string Source, long Epoch, int? Width = null,
         int? Height = null, int? FramesPerSecond = null, int? TargetBitrateKbps = null, string? Codec = null,
         [property: System.Text.Json.Serialization.JsonIgnore(
-            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? IsMuted = null);
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? IsMuted = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(
+            Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] bool? ScreenPreview = null);
 }

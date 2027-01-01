@@ -4,10 +4,12 @@ using Rokat.Domain.Media;
 namespace Rokat.Server.Media.Sfu;
 
 /// <summary>Stores one slot assignment and its currently published sources for an authenticated participant.</summary>
-public sealed class SfuPeer(int slot, long epoch, MediaSessionAccess access, int sourceCount,
+public sealed partial class SfuPeer(int slot, long epoch, MediaSessionAccess access, int sourceCount,
     SemaphoreSlim rosterGate)
 {
     private readonly Lock _gate = new();
+    private int _screenPreviewReceiveAllowed = access.CanSubscribe &&
+        (access.ReceiveSources & MediaPublishSources.Screen) != 0 ? 1 : 0;
     private MediaPublishSources _allowed = SupportedSources(access.Sources, sourceCount);
     private MediaPublishSources _published;
     private bool? _microphoneMuted;
@@ -85,6 +87,7 @@ public sealed class SfuPeer(int slot, long epoch, MediaSessionAccess access, int
             _close = null;
             _published = MediaPublishSources.None;
             _microphoneMuted = null;
+            ClearScreenPreview();
         }
 
         // A send may already have captured the callback before it was cleared.
@@ -105,6 +108,7 @@ public sealed class SfuPeer(int slot, long epoch, MediaSessionAccess access, int
                 _allowed = SupportedSources(sources, sourceCount);
                 toDisable = _published & ~sources;
                 _published &= sources;
+                if ((_published & MediaPublishSources.Screen) == 0) ClearScreenPreview();
                 if ((_published & MediaPublishSources.Microphone) == 0)
                     _microphoneMuted = null;
                 apply = _applySources;
@@ -128,7 +132,7 @@ public sealed class SfuPeer(int slot, long epoch, MediaSessionAccess access, int
         if (changed is not null) await changed().ConfigureAwait(false);
     }
 
-    public void RecordPublished(MediaPublishSources source, bool enabled)
+    public void RecordPublished(MediaPublishSources source, bool enabled, Guid? screenPreviewId = null)
     {
         lock (_gate)
         {
@@ -136,6 +140,16 @@ public sealed class SfuPeer(int slot, long epoch, MediaSessionAccess access, int
             if (!enabled || !wasPublished) _knownDemand &= ~source;
             if (source == MediaPublishSources.Screen && enabled && !wasPublished)
                 _screenEpoch = Interlocked.Increment(ref _nextScreenEpoch);
+            if (source == MediaPublishSources.Screen)
+            {
+                var id = enabled && !IsBot && screenPreviewId is { } value && value != Guid.Empty ? value : (Guid?)null;
+                if (_screenPreviewId != id)
+                {
+                    ClearScreenPreview();
+                    if (wasPublished && enabled) _screenEpoch = Interlocked.Increment(ref _nextScreenEpoch);
+                    _screenPreviewId = id;
+                }
+            }
             _published = enabled ? _published | source : _published & ~source;
             if (source == MediaPublishSources.Microphone && (!enabled || !wasPublished))
                 _microphoneMuted = null;

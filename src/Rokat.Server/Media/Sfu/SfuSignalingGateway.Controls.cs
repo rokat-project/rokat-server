@@ -12,10 +12,10 @@ public sealed partial class SfuSignalingGateway
 {
     private async Task RelayControlsUntilClosedAsync(WebSocket downstream, WebSocket upstream, SfuPeer peer,
         MediaSignalingPermit initialPermit, ChannelReader<byte[]> upstreamResponses, Task upstreamReceiver,
-        TurnRenewals renewals, CancellationToken cancellationToken)
+        TurnRenewals renewals, IServiceScopeFactory scopes, CancellationToken cancellationToken)
     {
         var controls = RelayControlsAndRosterAsync(downstream, upstream, peer, initialPermit, upstreamResponses,
-            renewals, cancellationToken);
+            renewals, scopes, cancellationToken);
         var first = await Task.WhenAny(controls, upstreamReceiver).ConfigureAwait(false);
         if (first == upstreamReceiver && !cancellationToken.IsCancellationRequested)
             peer.CloseConnection();
@@ -25,17 +25,18 @@ public sealed partial class SfuSignalingGateway
 
     private async Task RelayControlsAndRosterAsync(WebSocket downstream, WebSocket upstream, SfuPeer peer,
         MediaSignalingPermit initialPermit, ChannelReader<byte[]> upstreamResponses,
-        TurnRenewals renewals, CancellationToken cancellationToken)
+        TurnRenewals renewals, IServiceScopeFactory scopes, CancellationToken cancellationToken)
     {
         await BroadcastRosterAsync(peer, cancellationToken).ConfigureAwait(false);
-        await RelayControlsAsync(downstream, upstream, peer, initialPermit, upstreamResponses, renewals, cancellationToken)
+        await RelayControlsAsync(downstream, upstream, peer, initialPermit, upstreamResponses, renewals, scopes, cancellationToken)
             .ConfigureAwait(false);
     }
 
     private async Task RelayControlsAsync(WebSocket downstream, WebSocket upstream, SfuPeer peer,
         MediaSignalingPermit initialPermit, ChannelReader<byte[]> upstreamResponses,
-        TurnRenewals renewals, CancellationToken cancellationToken)
+        TurnRenewals renewals, IServiceScopeFactory scopes, CancellationToken cancellationToken)
     {
+        await using var previews = new SfuScreenPreviewWorker(room, scopes, peer, logger, cancellationToken);
         var lastIceConfig = 0L;
         while (downstream.State == WebSocketState.Open)
         {
@@ -47,6 +48,11 @@ public sealed partial class SfuSignalingGateway
                 throw new MediaAccessException("Forbidden");
             var signaling = JsonSerializer.Deserialize<SignalingCommand>(message, JsonOptions);
             if (signaling is { Type: "ice-config" or "ice-restart" }) renewals.PrioritizeRecovery();
+            if (signaling is { Type: "screen-preview-request" or "screen-preview-frame" or "screen-preview-part" })
+            {
+                previews.TryQueue(message, signaling.Type);
+                continue;
+            }
             switch (signaling)
             {
                 case { Type: "turn-renew" }:
@@ -152,7 +158,7 @@ public sealed partial class SfuSignalingGateway
                     switch (control.Type)
                     {
                         case "publish" when IsSuccess(upstreamResponse):
-                            peer.RecordPublished(GetSource(control.Source), control.Enabled!.Value);
+                            peer.RecordPublished(GetSource(control.Source), control.Enabled!.Value, control.ScreenPreviewId);
                             if (control.Enabled.Value && IsVideoSource(control.Source))
                                 peer.TrySetVideoMetadata(GetSource(control.Source), new VideoSourceMetadata(
                                     control.Width ?? 320, control.Height ?? 180, control.FramesPerSecond ?? 10,
@@ -191,6 +197,7 @@ public sealed partial class SfuSignalingGateway
             var fresh = await admissions.AuthorizeSignalingAsync(initialPermit.Identity, initialPermit.RoomName,
                 cancellationToken).ConfigureAwait(false);
             var access = fresh.Access;
+            peer.UpdateScreenPreviewAccess(access);
             var source = GetSource(control.Source);
             if (peer.IsBot && source != MediaPublishSources.Microphone) return false;
             if (!control.Enabled!.Value) return true;
@@ -214,6 +221,7 @@ public sealed partial class SfuSignalingGateway
         if (peer.IsBot && control.Enabled!.Value) return false;
         var current = await admissions.AuthorizeSignalingAsync(initialPermit.Identity, initialPermit.RoomName,
             cancellationToken).ConfigureAwait(false);
+        peer.UpdateScreenPreviewAccess(current.Access);
         var subscribedSource = GetSource(control.Source);
         return !control.Enabled!.Value || (current.Access.ReceiveSources & subscribedSource) == subscribedSource;
     }
@@ -368,7 +376,8 @@ public sealed partial class SfuSignalingGateway
                 return new RosterTrack(peer.Slot, peer.Identity, source.Name, epoch,
                     metadata?.Width, metadata?.Height, metadata?.FramesPerSecond,
                     metadata?.TargetBitrateKbps, source.Name == "screen" ? metadata?.Codec : null,
-                    source.Flag == MediaPublishSources.Microphone ? microphoneMuted : null);
+                    source.Flag == MediaPublishSources.Microphone ? microphoneMuted : null,
+                    source.Flag == MediaPublishSources.Screen && peer.HasScreenPreview(epoch) ? true : null);
             });
         })]);
         return JsonSerializer.SerializeToUtf8Bytes(roster, JsonOptions);
