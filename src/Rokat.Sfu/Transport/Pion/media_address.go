@@ -1,0 +1,49 @@
+package main
+
+import (
+	"net"
+	"net/netip"
+)
+
+// Reject non-public addresses before ICE can select a remote peer.
+var mediaExcludedPrefixes = [...]netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("2001::/23"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3fff::/20"),
+}
+
+var mediaGlobalIPv6 = netip.MustParsePrefix("2000::/3")
+
+func isAllowedMediaIP(ip net.IP) bool {
+	if lanDebugConfigured() {
+		return lanDebugAllows(lanDebugConfiguration, ip)
+	}
+	return isPublicMediaIP(ip)
+}
+
+func isPublicMediaIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || (addr.Is6() && !mediaGlobalIPv6.Contains(addr)) {
+		return false
+	}
+	for _, prefix := range mediaExcludedPrefixes {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}

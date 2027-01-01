@@ -1,0 +1,744 @@
+#!/usr/bin/env bash
+# Standalone Proxmox helper.
+set -euo pipefail
+umask 077
+
+readonly HELPER_MARKER='__ROKAT_PAYLOAD_BELOW__'
+work_dir=
+interactive=false
+bundle_path=
+CONTAINER_LOCK_FD=
+MAINTENANCE_CTID=
+SAFE_TO_RESUME=false
+JOURNAL=
+RECOVERY_HELPER_CT=
+RECOVERY_HELPER_PATH=
+RECOVERY_MOUNT_CT=
+EXTERNAL_BACKUP=
+EXTERNAL_SHA256=
+resume_if_safe() {
+  if [[ $SAFE_TO_RESUME == true && -n $MAINTENANCE_CTID ]]; then
+    local fields version epoch phase action
+    if fields=$(recovery_journal_fields) && IFS=$'\t' read -r version epoch phase action <<< "$fields" &&
+       pct exec "$MAINTENANCE_CTID" -- /usr/local/sbin/rokat-update-container maintenance-cancel "$version" "$epoch"; then
+      [[ -z $JOURNAL ]] || journal finish resumed || printf '%s\n' 'Inspect the recovery journal.' >&2
+    else
+      printf 'CT %s remains in maintenance. Use pre-apply recovery with external traffic isolated.\n' "$MAINTENANCE_CTID" >&2
+    fi
+  fi
+  SAFE_TO_RESUME=false
+  MAINTENANCE_CTID=
+}
+cleanup_recovery_helper() {
+  if [[ -n $RECOVERY_HELPER_CT && -n $RECOVERY_HELPER_PATH ]]; then
+    pct exec "$RECOVERY_HELPER_CT" -- rm -f -- "$RECOVERY_HELPER_PATH" >/dev/null 2>&1 ||
+      printf 'Remove temporary recovery helper %s from CT %s after inspection.\n' "$RECOVERY_HELPER_PATH" "$RECOVERY_HELPER_CT" >&2
+    RECOVERY_HELPER_CT=; RECOVERY_HELPER_PATH=
+  fi
+}
+cleanup_recovery_mount() {
+  if [[ -n $RECOVERY_MOUNT_CT ]]; then
+    if pct unmount "$RECOVERY_MOUNT_CT"; then
+      RECOVERY_MOUNT_CT=
+    else
+      printf 'Inspect the mount for CT %s before continuing.\n' "$RECOVERY_MOUNT_CT" >&2
+      return 1
+    fi
+  fi
+}
+cleanup() { resume_if_safe; cleanup_recovery_helper; cleanup_recovery_mount || true; [[ -z $work_dir ]] || rm -rf -- "$work_dir"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+die() { printf '%s\n' "$*" >&2; return 1; }
+require_pve() {
+  (( EUID == 0 )) || { die 'Run this helper as root on the Proxmox node.'; return 1; }
+  for command in pct pvesh pveam pvesm vzdump curl python3 openssl sha256sum tar flock; do
+    command -v "$command" >/dev/null || { die "Required command is missing: $command"; return 1; }
+  done
+  command -v pveversion >/dev/null || { die 'This helper must run on a Proxmox VE node.'; return 1; }
+}
+load_embedded_helpers() {
+  [[ -z $work_dir ]] || return 0
+  work_dir=$(mktemp -d /var/tmp/rokat-proxmox.XXXXXX)
+  local encoded=$work_dir/helpers.tar.gz helper_root=$work_dir/deploy
+  awk -v marker="$HELPER_MARKER" 'found {print} $0 == marker {found=1}' "$0" |
+    base64 --decode > "$encoded" ||
+    { die 'The embedded Proxmox helper payload is missing or damaged.'; return 1; }
+  tar -tzf "$encoded" > "$work_dir/helpers.members"
+  tar -tvzf "$encoded" > "$work_dir/helpers.types"
+  awk 'substr($1,1,1)!="-" && substr($1,1,1)!="d" {bad=1} END {exit bad}' "$work_dir/helpers.types" ||
+    { die 'The embedded helper payload contains unsupported entries.'; return 1; }
+  while IFS= read -r member; do
+    while [[ $member == ./* ]]; do member=${member#./}; done
+    member=${member%/}
+    [[ -z $member || $member == . ]] && continue
+    [[ $member =~ ^[A-Za-z0-9._/-]+$ && $member != /* && /$member/ != */../* ]] ||
+      { die 'The embedded helper payload contains an unsafe path.'; return 1; }
+    case "$member" in
+      deploy|deploy/proxmox|deploy/prod|deploy/scripts|deploy/scripts/release|deploy/scripts/release/verify-release.py|deploy/scripts/release/update-journal.py|\
+      deploy/proxmox/create.sh|deploy/proxmox/install-container.sh|deploy/proxmox/update-container.sh|deploy/proxmox/wizard.py|\
+      deploy/proxmox/setup-host-network.sh|deploy/proxmox/rokat-turn-local-route.service|deploy/prod/network.sh|deploy/prod/public-address.py|deploy/prod/configure-turn-local-route.sh) ;;
+      *) die "Unexpected embedded helper: $member"; return 1 ;;
+    esac
+  done < "$work_dir/helpers.members"
+  mkdir -- "$work_dir/payload"
+  tar -xzf "$encoded" --no-same-owner --no-same-permissions -C "$work_dir/payload"
+  helper_root=$work_dir/payload/deploy
+  for path in proxmox/create.sh proxmox/install-container.sh proxmox/update-container.sh proxmox/setup-host-network.sh proxmox/wizard.py \
+      proxmox/rokat-turn-local-route.service prod/network.sh prod/public-address.py prod/configure-turn-local-route.sh \
+      scripts/release/verify-release.py scripts/release/update-journal.py; do
+    [[ -s $helper_root/$path ]] || { die "A bundled helper is missing: $path"; return 1; }
+  done
+  HELPER_ROOT=$helper_root
+}
+fetch_latest_release() {
+  require_pve
+  local mode=${1:-download} verifier fields
+  load_embedded_helpers || return 1
+  verifier=$HELPER_ROOT/scripts/release/verify-release.py
+  # Each LXC has its own installed version. A fresh install has no version to compare.
+  RELEASE_ENVELOPE=$work_dir/rokat-release.json
+  python3 "$verifier" fetch --output "$RELEASE_ENVELOPE" --no-state || {
+    die 'No verified Stable release is available from the site or GitHub.'; return 1;
+  }
+  fields=$(python3 "$verifier" fields "$RELEASE_ENVELOPE") || return 1
+  IFS=$'\t' read -r RELEASE_VERSION RELEASE_EPOCH _ _ <<< "$fields"
+  fields=$(python3 "$verifier" asset "$RELEASE_ENVELOPE" native) || return 1
+  IFS=$'\t' read -r RELEASE_NAME RELEASE_SIZE RELEASE_SHA256 <<< "$fields"
+  RELEASE_BUNDLE_ID=${RELEASE_SHA256:0:16}
+  printf 'Latest verified stable server: %s\n' "$RELEASE_VERSION"
+  [[ $mode == metadata ]] && return 0
+  [[ $mode == download ]] || { die "Unknown release fetch mode: $mode"; return 1; }
+  download_native_bundle
+}
+download_native_bundle() {
+  bundle_path=$work_dir/$RELEASE_NAME
+  python3 "$HELPER_ROOT/scripts/release/verify-release.py" download "$RELEASE_ENVELOPE" native "$bundle_path" || return 1
+  printf '%s  %s\n' "$RELEASE_SHA256" "$RELEASE_NAME" > "$bundle_path.sha256"
+}
+read_answer() {
+  local prompt=$1 default=${2:-} answer
+  if [[ -n $default ]]; then read -r -p "$prompt [$default]: " answer || return 1; answer=${answer:-$default}
+  else read -r -p "$prompt: " answer || return 1; fi
+  REPLY=$answer
+}
+confirm() {
+  local prompt=$1 answer
+  read -r -p "$prompt [y/N]: " answer || return 1
+  [[ ${answer,,} == y || ${answer,,} == yes ]]
+}
+select_container() {
+  local ctid
+  printf '\nAvailable containers\n'
+  pct list
+  while :; do
+    read_answer 'Rokat container ID' || return 1
+    ctid=$REPLY
+    [[ $ctid =~ ^[1-9][0-9]{2,8}$ ]] || { printf '%s\n' 'Enter a numeric CTID.'; continue; }
+    pct config "$ctid" >/dev/null 2>&1 || { printf '%s\n' 'That CTID does not exist.'; continue; }
+    pct exec "$ctid" -- test -s /opt/rokat/current/manifest.json 2>/dev/null ||
+      { printf '%s\n' 'That container does not have a supported Rokat installation.'; continue; }
+    CTID=$ctid
+    return 0
+  done
+}
+install_update_helper() {
+  pct exec "$CTID" -- python3 -c 'import json, os, shutil, sys, tarfile; sys.exit(sys.version_info < (3, 11))' || {
+    die "Python 3.11+ is required inside CT $CTID. Install the Debian python3 package and retry before stopping Rokat."
+    return 1
+  }
+  pct push "$CTID" "$HELPER_ROOT/proxmox/update-container.sh" \
+    /usr/local/sbin/rokat-update-container --perms 700 || return 1
+}
+container_releases() {
+  pct exec "$CTID" -- test -x /usr/local/sbin/rokat-update-container || return 1
+  pct exec "$CTID" -- /usr/local/sbin/rokat-update-container list
+}
+installed_manifest() {
+  local metadata
+  metadata=$(pct exec "$CTID" -- cat /opt/rokat/current/manifest.json) || return 1
+  python3 -c '
+import json, re, sys
+data = json.load(sys.stdin)
+version, epoch = data.get("version"), data.get("databaseSchemaVersion")
+number = r"(?:0|[1-9][0-9]{0,8})"
+if not isinstance(version, str) or not re.fullmatch(rf"{number}\.{number}\.{number}(?:-[0-9A-Za-z.-]+)?", version):
+    raise SystemExit("Invalid installed version")
+if type(epoch) is not int or not 1 <= epoch < 10**9:
+    raise SystemExit("Missing or invalid database schema epoch")
+print(version, epoch, sep="\t")
+' <<< "$metadata"
+}
+show_update_status() {
+  local details current epoch
+  select_container || return 1
+  details=$(installed_manifest) || { die 'Could not read a supported installed manifest.'; return 1; }
+  IFS=$'\t' read -r current epoch <<< "$details"
+  fetch_latest_release metadata || return 1
+  printf 'Installed version: %s (database epoch %s)\nLatest stable:     %s\n' "$current" "$epoch" "$RELEASE_VERSION"
+  if stable_version_greater "$RELEASE_VERSION" "$current"; then
+    printf '%s\n' 'Use Update to validate schema compatibility, back up, and install the stable release.'
+  else
+    printf '%s\n' 'The installed version is at least as new as the latest stable release.'
+  fi
+}
+stable_version_greater() {
+  local candidate=$1 installed=$2 candidate_base installed_base ca cb cc ia ib ic
+  local installed_pre left right pair
+  [[ $candidate =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] || return 2
+  [[ $installed =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(-[0-9A-Za-z.-]+)?$ ]] || return 2
+  candidate_base=$candidate; installed_base=${installed%%-*}
+  installed_pre=
+  [[ $installed == *-* ]] && installed_pre=${installed#*-}
+  IFS=. read -r ca cb cc <<< "$candidate_base"
+  IFS=. read -r ia ib ic <<< "$installed_base"
+  for pair in "$ca:$ia" "$cb:$ib" "$cc:$ic"; do
+    left=${pair%%:*}; right=${pair#*:}
+    ((10#$left > 10#$right)) && return 0
+    ((10#$left < 10#$right)) && return 1
+  done
+  [[ -n $installed_pre ]]
+}
+select_backup_storage() {
+  local stores selected
+  stores=$(pvesm status --content backup --enabled 1 | awk 'NR > 1 && $3 == "active" {print $1}') || return 1
+  [[ -n $stores ]] || { die 'No enabled Proxmox storage supports backups. Configure one before updating.'; return 1; }
+  printf '\nBackup storages\n%s\n' "$stores"
+  local default=${stores%%$'\n'*}
+  while :; do
+    read_answer 'Backup storage' "$default" || return 1
+    selected=$REPLY
+    grep -Fxq -- "$selected" <<< "$stores" || { printf '%s\n' 'Choose one of the enabled backup storages.'; continue; }
+    BACKUP_STORAGE=$selected
+    return 0
+  done
+}
+backup_container() {
+  local status before after added
+  status=$(pct status "$CTID" | awk '{print $2}')
+  [[ $status == running ]] || { die 'The Rokat LXC must be running before update or rollback.'; return 1; }
+  before=$work_dir/backups-before
+  after=$work_dir/backups-after
+  pvesm list "$BACKUP_STORAGE" --content backup --vmid "$CTID" |
+    awk '$1 ~ /:backup\// && $4+0 > 0 {print $1}' | sort -u > "$before" || {
+      die 'Could not list existing backup volumes.'; return 1;
+    }
+  if ! vzdump "$CTID" --mode stop --storage "$BACKUP_STORAGE"; then
+    die 'The Proxmox backup failed. The application was not changed.'; return 1
+  fi
+  [[ $(pct status "$CTID" | awk '{print $2}') == running ]] ||
+    { die 'The backup completed, but Proxmox did not restart the container.'; return 1; }
+  pvesm list "$BACKUP_STORAGE" --content backup --vmid "$CTID" |
+    awk '$1 ~ /:backup\// && $4+0 > 0 {print $1}' | sort -u > "$after" || {
+      die 'Could not verify the new backup volume.'; return 1;
+    }
+  added=$(comm -13 "$before" "$after")
+  [[ -n $added && $added != *$'\n'* ]] || {
+    die 'Could not uniquely identify a nonempty new backup volume. Inspect Proxmox storage before continuing.'; return 1;
+  }
+  BACKUP_VOLUME=$added
+  printf 'Backup volume: %s\n' "$BACKUP_VOLUME"
+}
+check_backup_space() {
+  local root_bytes available_kib required
+  root_bytes=$(pct exec "$CTID" -- du -sx --apparent-size -B1 / | awk '{print $1}') || {
+    die 'Could not estimate the LXC root filesystem size.'; return 1;
+  }
+  available_kib=$(pvesm status --content backup --enabled 1 | awk -v name="$BACKUP_STORAGE" '$1==name && $3=="active" {print $6}') || return 1
+  [[ $root_bytes =~ ^[0-9]+$ && $available_kib =~ ^[0-9]+$ ]] || {
+    die 'Could not determine available backup storage.'; return 1;
+  }
+  # A compressed vzdump may be slightly larger than its input. Reserve room for growth and metadata.
+  required=$((root_bytes + root_bytes / 10 + 67108864))
+  ((available_kib * 1024 >= required)) || {
+    die 'Insufficient space on the selected Proxmox backup storage.'; return 1;
+  }
+}
+check_bundle_space() {
+  local available
+  available=$(pct exec "$CTID" -- df -PB1 /root | awk 'NR==2 {print $4}') || return 1
+  [[ $available =~ ^[0-9]+$ ]] && ((available >= RELEASE_SIZE + 67108864)) || {
+    die 'Insufficient space to transfer the release into the LXC.'; return 1;
+  }
+}
+check_container_backup_layout() {
+  local configuration
+  configuration=$(pct config "$CTID") || return 1
+  if grep -Eq '^(mp[0-9]+|lxc\.mount\.entry|dev[0-9]+):|^rootfs:.*(^|,)backup=0(,|$)' <<< "$configuration"; then
+    die 'Extra mounts or an excluded root filesystem require a separately verified backup. Automated update is blocked.'
+    return 1
+  fi
+}
+acquire_container_lock() {
+  local mode=${1:-new}
+  [[ -z $CONTAINER_LOCK_FD ]] || { die 'A Rokat container operation is already active in this helper.'; return 1; }
+  exec {CONTAINER_LOCK_FD}>"/run/lock/rokat-proxmox-$CTID.lock" || return 1
+  if ! flock -n "$CONTAINER_LOCK_FD"; then
+    exec {CONTAINER_LOCK_FD}>&-
+    CONTAINER_LOCK_FD=
+    die "Another helper is already changing CT $CTID."; return 1
+  fi
+  [[ ! -L /var/lib/rokat-update ]] || { die 'The update state directory must not be a symlink.'; return 1; }
+  install -d -m 700 /var/lib/rokat-update
+  sync -f /var/lib
+  [[ $(stat -c %u /var/lib/rokat-update) == 0 ]] || { die 'The update state directory must be owned by root.'; return 1; }
+  EXTERNAL_BACKUP=; EXTERNAL_SHA256=
+  JOURNAL=/var/lib/rokat-update/ct-$CTID-operation.json
+  if [[ -e $JOURNAL || -L $JOURNAL ]]; then
+    [[ -f $JOURNAL && ! -L $JOURNAL && $(stat -c %u -- "$JOURNAL") == 0 &&
+       $((8#$(stat -c %a -- "$JOURNAL") & 022)) == 0 ]] || {
+      die "A protected recovery journal is required: $JOURNAL"; return 1;
+    }
+    journal finalize || return 1
+  fi
+  if [[ $mode == recover ]]; then
+    [[ -f $JOURNAL ]] || { die 'No unfinished operation. Check the last-operation.json receipt for this CT.'; return 1; }
+  else
+    [[ ! -e $JOURNAL && ! -L $JOURNAL ]] || {
+      die "An interrupted update needs recovery. Inspect $JOURNAL."; return 1;
+    }
+  fi
+}
+release_container_lock() {
+  resume_if_safe
+  cleanup_recovery_helper
+  cleanup_recovery_mount || exit 1
+  [[ -z $CONTAINER_LOCK_FD ]] || { flock -u "$CONTAINER_LOCK_FD" || true; exec {CONTAINER_LOCK_FD}>&-; CONTAINER_LOCK_FD=; }
+}
+enter_maintenance() {
+  journal phase closing || return 1
+  pct exec "$CTID" -- /usr/local/sbin/rokat-update-container maintenance-enter || {
+    journal failed || true
+    die 'Could not enter maintenance. Inspect the LXC maintenance marker and systemd before retrying.'; return 1;
+  }
+  MAINTENANCE_CTID=$CTID
+  SAFE_TO_RESUME=true
+  journal phase stopped
+}
+confirm_external_backup() {
+  local backup checksum
+  printf '\nThe Rokat services are stopped. Stop any other writers to the external MariaDB now.\n'
+  printf '%s\n' 'Create a consistent external database backup and verify a restore on an isolated database.'
+  read_answer 'Absolute path to the verified backup file on this Proxmox node' || return 1
+  backup=$REPLY
+  [[ $backup == /* && -f $backup && ! -L $backup && -s $backup ]] || {
+    die 'A nonempty regular backup file on the node is required.'; return 1;
+  }
+  [[ $(stat -c %u -- "$backup") == 0 && $((8#$(stat -c %a -- "$backup") & 077)) == 0 ]] || {
+    die 'The external backup must be owned by root and private.'; return 1;
+  }
+  checksum=$(sha256sum -- "$backup"); checksum=${checksum%% *}
+  EXTERNAL_BACKUP=$backup
+  EXTERNAL_SHA256=$checksum
+  printf 'External backup: %s\nSHA-256: %s\n' "$backup" "$checksum"
+  confirm 'Have all writers been stopped and the external backup been successfully restored on an isolated database?' || return 1
+}
+journal() { python3 "$HELPER_ROOT/scripts/release/update-journal.py" "$JOURNAL" "$@"; }
+recovery_journal_fields() {
+  [[ -n $CONTAINER_LOCK_FD && -n $JOURNAL && -f $JOURNAL && ! -L $JOURNAL ]] || return 1
+  [[ $(stat -c %u -- "$JOURNAL") == 0 && $((8#$(stat -c %a -- "$JOURNAL") & 022)) == 0 ]] || return 1
+  python3 - "$JOURNAL" "$CTID" <<'PY'
+import json, re, sys
+path, ctid = sys.argv[1:]
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate journal field")
+        result[key] = value
+    return result
+with open(path, encoding="utf-8") as file:
+    data = json.load(file, object_pairs_hook=unique)
+version, schema, phase, action = (data.get(key) for key in ("currentVersion", "currentSchema", "phase", "action"))
+number = r"(?:0|[1-9][0-9]{0,8})"
+if (data.get("container") != ctid or action not in ("update", "rollback") or
+        data.get("result") not in ("pending", "recovery-required") or
+        phase not in ("prepared", "closing", "stopped", "backed-up") or
+        not isinstance(version, str) or not re.fullmatch(rf"{number}\.{number}\.{number}(?:-[0-9A-Za-z.-]+)?", version) or
+        type(schema) is not int or not 1 <= schema < 10**9):
+    raise SystemExit("Journal is not a matching pre-apply operation")
+print(version, schema, phase, action, sep="\t")
+PY
+}
+confirm_backup() {
+  printf '\nThe complete LXC will be stopped during this consistent backup.\n'
+  confirm "Create a vzdump backup of CT $CTID on $BACKUP_STORAGE before continuing?"
+}
+verify_stopped_hold_at_root() {
+  local root=$1 version=$2 epoch=$3 path target unit dropin
+  for path in etc/rokat/update-maintenance var/lib/rokat/.rokat-maintenance; do
+    [[ -f $root/$path && ! -L $root/$path && $(realpath -e -- "$root/$path") == "$root/$path" ]] || return 1
+  done
+  for unit in rokat-server.service rokat-sfu.service; do
+    dropin=$root/etc/systemd/system/$unit.d/90-rokat-update-maintenance.conf
+    [[ -f $dropin && ! -L $dropin && $(realpath -e -- "$dropin") == "$dropin" ]] &&
+      printf '[Unit]\nConditionPathExists=!/etc/rokat/update-maintenance\n' | cmp -s - "$dropin" || return 1
+  done
+  [[ $(realpath -e -- "$root/opt/rokat") == "$root/opt/rokat" ]] || return 1
+  target=$(readlink -- "$root/opt/rokat/current") || return 1
+  [[ $target =~ ^releases/[a-f0-9]{16}$ ]] || return 1
+  path=$root/opt/rokat/$target/manifest.json
+  [[ -f $path && ! -L $path && $(realpath -e -- "$path") == "$path" ]] || return 1
+  python3 - "$path" "$version" "$epoch" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as file:
+    manifest = json.load(file)
+if manifest.get("version") != sys.argv[2] or type(manifest.get("databaseSchemaVersion")) is not int or str(manifest["databaseSchemaVersion"]) != sys.argv[3]:
+    raise SystemExit(1)
+PY
+}
+verify_stopped_container_hold() {
+  local version=$1 epoch=$2 root=/var/lib/lxc/$CTID/rootfs
+  check_container_backup_layout || return 1
+  command -v findmnt >/dev/null || return 1
+  if findmnt -rn --mountpoint "$root" >/dev/null; then
+    die 'The stopped CT is already mounted. Inspect it before recovery.'; return 1
+  fi
+  pct mount "$CTID" || return 1
+  RECOVERY_MOUNT_CT=$CTID
+  if ! findmnt -rn --mountpoint "$root" >/dev/null ||
+     ! verify_stopped_hold_at_root "$root" "$version" "$epoch"; then
+    cleanup_recovery_mount || true
+    die 'The stopped CT has no matching durable maintenance hold. Keep traffic isolated.'; return 1
+  fi
+  cleanup_recovery_mount
+}
+recover_original_container() {
+  local fields version epoch phase action status details current current_epoch
+  printf '\nAvailable containers\n'
+  pct list
+  read_answer 'CTID with the interrupted operation' || return 1
+  [[ $REPLY =~ ^[1-9][0-9]{2,8}$ ]] || { die 'Enter a numeric CTID.'; return 1; }
+  CTID=$REPLY
+  pct config "$CTID" >/dev/null 2>&1 || { die 'The CTID does not exist.'; return 1; }
+  acquire_container_lock recover || return 1
+  fields=$(recovery_journal_fields) || { die 'Only a matching pre-apply journal can be resumed.'; return 1; }
+  IFS=$'\t' read -r version epoch phase action <<< "$fields"
+  printf 'Original version: %s, schema: %s, phase: %s, action: %s\n' "$version" "$epoch" "$phase" "$action"
+  printf '%s\n' 'Isolate all external HTTP, WebSocket, TURN and media traffic, stop other database writers, and verify the database is unchanged first.'
+  read_answer 'Type TRAFFIC ISOLATED to resume the original release' || return 1
+  [[ $REPLY == 'TRAFFIC ISOLATED' ]] || { die 'Recovery cancelled.'; return 1; }
+  status=$(pct status "$CTID" | awk '{print $2}') || return 1
+  if [[ $status == stopped ]]; then
+    [[ $phase == stopped || $phase == backed-up ]] || {
+      die 'Cannot start a stopped CT without a durably recorded maintenance hold.'; return 1;
+    }
+    verify_stopped_container_hold "$version" "$epoch" || return 1
+    pct start "$CTID" || { die 'Could not start the CT with its maintenance hold.'; return 1; }
+  elif [[ $status != running ]]; then
+    die 'The CT must be running or stopped.'; return 1
+  fi
+  details=$(installed_manifest) || { die 'Could not read the original release.'; return 1; }
+  IFS=$'\t' read -r current current_epoch <<< "$details"
+  [[ $current == "$version" && $current_epoch == "$epoch" ]] || {
+    die 'The active release differs from the pre-apply journal.'; return 1;
+  }
+  pct exec "$CTID" -- python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || {
+    die 'Python 3.11+ is required in the CT.'; return 1;
+  }
+  local recovery_path=/root/rokat-update-recovery-$BASHPID.sh
+  pct exec "$CTID" -- test ! -e "$recovery_path" && pct exec "$CTID" -- test ! -L "$recovery_path" || {
+    die 'The temporary recovery helper path already exists.'; return 1;
+  }
+  RECOVERY_HELPER_CT=$CTID; RECOVERY_HELPER_PATH=$recovery_path
+  pct push "$CTID" "$HELPER_ROOT/proxmox/update-container.sh" "$recovery_path" --perms 700 || {
+    die 'Could not copy the recovery helper.'; return 1;
+  }
+  pct exec "$CTID" -- bash "$recovery_path" maintenance-resume-original \
+    "$version" "$epoch" "$phase" --traffic-isolated || {
+      die 'Original release could not be resumed. Keep traffic isolated and inspect the CT.'; return 1;
+    }
+  journal finish resumed || { die 'The release resumed but the journal needs inspection.'; return 1; }
+  printf '%s\n' 'Original services are healthy. Verify the application before removing external isolation.'
+}
+verify_external_backup_unchanged() {
+  local actual
+  [[ -f $EXTERNAL_BACKUP && ! -L $EXTERNAL_BACKUP ]] || return 1
+  actual=$(sha256sum -- "$EXTERNAL_BACKUP") || return 1
+  [[ ${actual%% *} == "$EXTERNAL_SHA256" ]]
+}
+read_install_options() {
+  local profile connection public_url node_ip trusted_proxy=""
+  read_answer 'Choose installation profile: 1) Default 2) Advanced' 1 || return 1
+  profile=$REPLY
+  [[ $profile == 1 || $profile == 2 ]] || { die 'Choose 1 or 2.'; return 1; }
+  read_answer 'Choose connection: 1) Public IPv4 with Noise 2) Domain with Caddy' 1 || return 1
+  connection=$REPLY
+  if [[ $connection == 1 ]]; then
+    read_answer 'Public IPv4 used by Rokat and SFU' || return 1
+    node_ip=$REPLY
+    public_url="http://$node_ip:5080"
+  elif [[ $connection == 2 ]]; then
+    read_answer 'Public domain served by Caddy, for example chat.example.org' || return 1
+    public_url="https://$REPLY"
+    read_answer 'Public IPv4 for SFU media and TURN' || return 1
+    node_ip=$REPLY
+    read_answer 'Caddy peer IP as seen by the LXC' || return 1
+    trusted_proxy=$REPLY
+  else
+    die 'Choose 1 for Noise or 2 for Caddy.'
+    return 1
+  fi
+  arguments=(--public-url "$public_url" --node-ip "$node_ip")
+  [[ -z $trusted_proxy ]] || arguments+=(--trusted-proxy "$trusted_proxy")
+  read_answer 'Container ID (leave empty for the next available ID)' || return 1
+  [[ -z $REPLY ]] || arguments+=(--ctid "$REPLY")
+  if [[ $profile == 2 ]]; then
+    local bridge storage template_storage ip gateway cores memory swap disk
+    read_answer 'Bridge' vmbr0 || return 1; bridge=$REPLY
+    read_answer 'Root disk storage' local-lvm || return 1; storage=$REPLY
+    read_answer 'Template storage' local || return 1; template_storage=$REPLY
+    read_answer 'Container network: dhcp or IPv4/CIDR' dhcp || return 1; ip=$REPLY
+    read_answer 'Gateway (leave empty for DHCP/default)' || return 1; gateway=$REPLY
+    read_answer 'CPU cores' 2 || return 1; cores=$REPLY
+    read_answer 'Memory MiB' 1024 || return 1; memory=$REPLY
+    read_answer 'Swap MiB' 512 || return 1; swap=$REPLY
+    read_answer 'Disk GiB' 4 || return 1; disk=$REPLY
+    arguments+=(--bridge "$bridge" --storage "$storage" --template-storage "$template_storage"
+      --ip "$ip" --cores "$cores" --memory "$memory" --swap "$swap" --disk "$disk")
+    [[ -z $gateway ]] || arguments+=(--gateway "$gateway")
+  fi
+  printf '\nThis will create a new Debian 13 unprivileged LXC using stable Rokat %s.\n' "$RELEASE_VERSION"
+  confirm 'Continue with installation?'
+}
+wizard() {
+  python3 -I "$HELPER_ROOT/proxmox/wizard.py" "$1" "${RELEASE_VERSION:-}" 3>"$work_dir/selection" || return 1
+  mapfile -d '' -t arguments < "$work_dir/selection" || return 1
+  ((${#arguments[@]} > 0))
+}
+# Both the host and pct exec write to the same log. Only show numbered milestones
+# in the interactive terminal. Keep timing the current step even while apt is quiet.
+show_install_progress() {
+  local line fragment='' start=$SECONDS last=0 elapsed
+  local step='^\[[0-9]+/[0-9]+\] [A-Za-z0-9 ,.-]+$'
+  while true; do
+    if IFS= read -r -t 1 line; then
+      line=$fragment$line
+      fragment=''
+      # APT may redraw the same terminal line before the next milestone.
+      line=${line%$'\r'}
+      line=${line##*$'\r'}
+      if [[ $line =~ $step ]]; then
+        if ((last > 0)); then printf '\r\033[K'; fi
+        printf '%s\n' "$line"
+        start=$SECONDS
+        last=0
+      fi
+    elif (($? > 128)); then
+      # A read timeout can split a line across two reads.
+      fragment+=$line
+    else
+      break
+    fi
+    elapsed=$((SECONDS - start))
+    if [[ -t 1 ]] && ((elapsed >= 10 && elapsed != last)); then
+      printf '\r        %ds elapsed' "$elapsed"
+      last=$elapsed
+    fi
+  done
+  if ((last > 0)); then printf '\r\033[K'; fi
+}
+install_new_container() {
+  local logfile ctid
+  local -a arguments
+  if [[ $interactive == true ]]; then
+    printf '\nChecking the latest signed Rokat release...\n'
+    fetch_latest_release metadata || return 1
+    wizard install || return 1
+    printf '\nInstalling Rokat %s   /   Downloading and verifying %s MiB\n\n' \
+      "$RELEASE_VERSION" "$(((RELEASE_SIZE + 1048575) / 1048576))"
+    download_native_bundle || return 1
+  else
+    fetch_latest_release || return 1
+    read_install_options || return 1
+  fi
+  arguments=(--bundle "$bundle_path" "${arguments[@]}")
+  logfile=$work_dir/install.log
+  if [[ $interactive == true ]]; then
+    if ! bash "$HELPER_ROOT/proxmox/create.sh" "${arguments[@]}" 2>&1 | tee "$logfile" | show_install_progress; then
+      printf '\nInstallation stopped. Last messages:\n' >&2
+      tail -n 15 "$logfile" >&2
+      if confirm 'Show the entire installation log?'; then cat "$logfile" >&2; fi
+      return 1
+    fi
+  elif ! bash "$HELPER_ROOT/proxmox/create.sh" "${arguments[@]}" 2>&1 | tee "$logfile"; then
+    die 'Installation failed. The new LXC, if created, was retained for diagnosis.'; return 1
+  fi
+  ctid=$(sed -n 's/^Rokat installed in unprivileged CT \([0-9][0-9]*\) .*/\1/p' "$logfile" | tail -n 1)
+  [[ $ctid =~ ^[1-9][0-9]{2,8}$ ]] || { die 'Installation completed but its CTID could not be identified.'; return 1; }
+  pct push "$ctid" "$HELPER_ROOT/proxmox/update-container.sh" \
+    /usr/local/sbin/rokat-update-container --perms 700 || {
+      die 'The installation succeeded, but the update checker could not be installed.'; return 1;
+    }
+  if [[ $interactive == true ]]; then
+    printf '\nRokat Server and SFU are ready   /   CT %s\n\n' "$ctid"
+    sed -n '/^Rokat installed in unprivileged CT /,$p' "$logfile" | tail -n +2
+  else
+    printf '\nThe installer and update checker are ready. CTID: %s\n' "$ctid"
+  fi
+}
+update_container() {
+  local details current inspected target_version target_epoch target_id provider status result current_epoch bundle_supported
+  local -a external=()
+  select_container || return 1
+  acquire_container_lock || return 1
+  details=$(installed_manifest) || { die 'Could not read the installed manifest.'; return 1; }
+  IFS=$'\t' read -r current current_epoch <<< "$details"
+  fetch_latest_release || return 1
+  if stable_version_greater "$RELEASE_VERSION" "$current"; then :
+  else
+    result=$?
+    ((result == 1)) && { printf 'Rokat %s is already at or newer than Stable %s.\n' "$current" "$RELEASE_VERSION"; return 0; }
+    die 'Cannot safely compare installed and stable versions.'; return 1
+  fi
+  printf '\nInstalled: %s\nTarget: %s\nDatabase schema: %s -> %s\n' \
+    "$current" "$RELEASE_VERSION" "$current_epoch" "$RELEASE_EPOCH"
+  printf '%s\n' 'Updating stops active calls and connections.'
+  printf '%s\n' 'Keep the previous bundle and vzdump. Restore the backup in isolation if the previous release cannot read the resulting database.'
+  confirm 'Prepare and inspect the verified release?' || return 1
+  install_update_helper || { die 'Could not install the in-container update helper.'; return 1; }
+  check_bundle_space || return 1
+  if ! pct push "$CTID" "$bundle_path" /root/rokat-update-bundle.tar.gz --perms 600; then
+    die 'Could not copy the verified stable release into the LXC.'; return 1
+  fi
+  if ! inspected=$(pct exec "$CTID" -- /usr/local/sbin/rokat-update-container inspect /root/rokat-update-bundle.tar.gz "$RELEASE_SHA256"); then
+    pct exec "$CTID" -- rm -f /root/rokat-update-bundle.tar.gz >/dev/null 2>&1 || true
+    die 'The release or database does not match the current schema.'; return 1
+  fi
+  IFS=$'\t' read -r target_version target_epoch target_id current provider status current_epoch bundle_supported <<< "$inspected"
+  if [[ $target_version != "$RELEASE_VERSION" || $target_epoch != "$RELEASE_EPOCH" || $target_id != "$RELEASE_BUNDLE_ID" ||
+        $bundle_supported != "$RELEASE_EPOCH" || ( $provider != sqlite && $provider != mariadb ) ]] ||
+     [[ $current_epoch != "$RELEASE_EPOCH" ]]; then
+    pct exec "$CTID" -- rm -f /root/rokat-update-bundle.tar.gz >/dev/null 2>&1 || true
+    die 'The bundle does not match the signed release.'; return 1
+  fi
+  printf '\nDatabase: %s (%s)\n' "$provider" "$status"
+  confirm 'Stop Rokat, back up and update this LXC?' || {
+    pct exec "$CTID" -- rm -f /root/rokat-update-bundle.tar.gz >/dev/null 2>&1 || true
+    return 1
+  }
+  pct exec "$CTID" -- rm -f /root/rokat-update-bundle.tar.gz || {
+    die 'Could not remove the temporary bundle before backup.'; return 1;
+  }
+  check_container_backup_layout || return 1
+  select_backup_storage && check_backup_space || return 1
+  confirm_backup || return 1
+  journal lxc "$current" "$target_version" "$current_epoch" "$target_epoch" update "$CTID" || return 1
+  enter_maintenance || return 1
+  if [[ $provider == mariadb ]]; then
+    confirm_external_backup || return 1
+    external=(--external-backup-confirmed)
+  fi
+  backup_container || return 1
+  journal backup "$BACKUP_VOLUME" "$EXTERNAL_BACKUP" "$EXTERNAL_SHA256" || return 1
+  if [[ $provider == mariadb ]]; then
+    verify_external_backup_unchanged || { die 'The external backup changed during the operation.'; return 1; }
+  fi
+  pct push "$CTID" "$bundle_path" /root/rokat-update-bundle.tar.gz --perms 600 || {
+    die 'The backup is complete, but the verified release could not be copied into the LXC.'; return 1;
+  }
+  # The verified backup is retained if switching releases fails.
+  journal phase applying || return 1
+  SAFE_TO_RESUME=false
+  if ! pct exec "$CTID" -- /usr/local/sbin/rokat-update-container apply /root/rokat-update-bundle.tar.gz "$RELEASE_SHA256" "$BACKUP_VOLUME" "${external[@]}"; then
+    journal failed || true
+    pct exec "$CTID" -- rm -f /root/rokat-update-bundle.tar.gz >/dev/null 2>&1 || true
+    die 'Update failed. Inspect maintenance state and logs. Restore the verified backup if the schema changed.'; return 1
+  fi
+  pct exec "$CTID" -- rm -f /root/rokat-update-bundle.tar.gz ||
+    printf '%s\n' 'Warning: the temporary bundle remains inside the LXC.' >&2
+  journal finish updated "$target_version" "$target_epoch" || return 1
+  printf '\nRokat %s is running in CT %s. Database schema: %s. Backup: %s\n' \
+    "$target_version" "$CTID" "$target_epoch" "$BACKUP_VOLUME"
+}
+rollback_container() {
+  local rows current choice current_version current_epoch target version epoch provider
+  local -a external=()
+  select_container || return 1
+  acquire_container_lock || return 1
+  install_update_helper || { die 'Could not install the release manager.'; return 1; }
+  rows=$(container_releases) || { die 'Could not list installed releases.'; return 1; }
+  IFS=$'\t' read -r current current_version current_epoch _ < <(awk -F '\t' '$4=="current" {print; exit}' <<< "$rows") ||
+    { die 'The active release cannot be identified.'; return 1; }
+  printf '\nInstalled releases\n'
+  printf '%s\n' "$rows" | awk -F '\t' '$4=="previous" {printf "  %s  version %s  schema %s\n", $1,$2,$3}'
+  read_answer 'Release ID to restore' || return 1
+  choice=$REPLY
+  [[ $choice =~ ^[a-f0-9]{16}$ && $choice != "$current" ]] || { die 'Choose a previous 16-character release ID.'; return 1; }
+  target=$(pct exec "$CTID" -- /usr/local/sbin/rokat-update-container rollback-check "$choice") || {
+    die 'The selected release cannot safely read the current database.'; return 1;
+  }
+  IFS=$'\t' read -r version epoch provider <<< "$target"
+  [[ $provider == sqlite || $provider == mariadb ]] || { die 'Unknown database provider.'; return 1; }
+  printf '\nRollback to %s (schema %s).\n' "$version" "$epoch"
+  confirm 'Stop Rokat, back up and restore this prior application release?' || return 1
+  check_container_backup_layout || return 1
+  select_backup_storage && check_backup_space || return 1
+  confirm_backup || return 1
+  journal lxc "$current_version" "$version" "$current_epoch" "$epoch" rollback "$CTID" || return 1
+  enter_maintenance || return 1
+  if [[ $provider == mariadb ]]; then
+    confirm_external_backup || return 1
+    external=(--external-backup-confirmed)
+  fi
+  backup_container || return 1
+  journal backup "$BACKUP_VOLUME" "$EXTERNAL_BACKUP" "$EXTERNAL_SHA256" || return 1
+  if [[ $provider == mariadb ]]; then
+    verify_external_backup_unchanged || { die 'The external backup changed during the operation.'; return 1; }
+  fi
+  journal phase rolling-back || return 1
+  SAFE_TO_RESUME=false
+  if ! pct exec "$CTID" -- /usr/local/sbin/rokat-update-container rollback "$choice" "$BACKUP_VOLUME" "${external[@]}"; then
+    journal failed || true
+    die 'Rollback failed. Inspect maintenance state and logs; restore the verified backup if needed.'; return 1
+  fi
+  journal finish rolled-back "$version" "$epoch" || return 1
+  printf '\nRokat was restored to %s in CT %s. Database schema: %s. Backup: %s\n' \
+    "$version" "$CTID" "$epoch" "$BACKUP_VOLUME"
+}
+main_menu() {
+  local choice
+  local -a arguments
+  require_pve
+  load_embedded_helpers
+  if [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb && ${ROKAT_PLAIN:-0} != 1 ]] &&
+    python3 -I -c 'import curses; curses.setupterm()' 2>/dev/null; then
+    interactive=true
+  fi
+  while :; do
+    if [[ $interactive == true ]]; then
+      if ! wizard menu; then
+        interactive=false
+        continue
+      fi
+      choice=${arguments[0]}
+    else
+      printf '\n  ROKAT SERVER — Proxmox VE\n'
+      printf '  Stable releases only\n\n'
+      printf '  1) Install a new container\n'
+      printf '  2) Update an existing container\n'
+      printf '  3) Check stable version\n'
+      printf '  4) Roll back an existing container\n'
+      printf '  5) Resume an interrupted pre-apply operation\n'
+      printf '  0) Exit\n\n'
+      read_answer 'Select an action' 3 || return 0
+      choice=$REPLY
+    fi
+    case "$choice" in
+      1) install_new_container || true ;;
+      2) update_container || true; release_container_lock ;;
+      3) show_update_status || true ;;
+      4) rollback_container || true; release_container_lock ;;
+      5) recover_original_container || true; release_container_lock ;;
+      0) return 0 ;;
+      *) printf '%s\n' 'Choose 0, 1, 2, 3, 4 or 5.' ;;
+    esac
+    if [[ $interactive == true ]]; then
+      read -r -p 'Press Enter to return to the menu... ' || return 0
+    fi
+  done
+}
+main_menu
+exit

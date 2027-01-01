@@ -1,0 +1,16 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RokatContractsRoot Condition="'$(RokatContractsRoot)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../rokat-contracts'))</RokatContractsRoot>
+    <RokatImportContractNamespaces Condition="'$(MSBuildProjectName)' != 'Rokat.Domain'">true</RokatImportContractNamespaces>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest</AnalysisLevel>
+    <Deterministic>true</Deterministic>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <Version>1.0.0</Version>
+    <Authors>Rokat contributors</Authors>
+    <Copyright>Copyright (c) 2026 xrAlex</Copyright>
+  </PropertyGroup>
+</Project>

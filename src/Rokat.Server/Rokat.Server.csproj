@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <RuntimeIdentifiers>linux-x64</RuntimeIdentifiers>
+    <RokatBuildNoise>true</RokatBuildNoise>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/Catalog/*.cs" Link="Shared/Catalog/%(Filename)%(Extension)" />
+    <ProjectReference Include="../Rokat.Application/Rokat.Application.csproj"/>
+    <ProjectReference Include="../Rokat.Infrastructure/Rokat.Infrastructure.csproj"/>
+    <ProjectReference Include="$(RokatContractsRoot)/src/Rokat.Contracts/Rokat.Contracts.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="Serilog"/>
+    <PackageReference Include="Serilog.Extensions.Hosting"/>
+    <PackageReference Include="Serilog.Sinks.Console"/>
+    <PackageReference Include="Serilog.Sinks.File"/>
+    <PackageReference Include="tusdotnet"/>
+  </ItemGroup>
+</Project>

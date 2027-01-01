@@ -1,0 +1,19 @@
+# Optional kernel routes for co-located TURN and SFU.
+services:
+  rokat-server:
+    # The entrypoint installs the routes, then drops privileges before starting .NET.
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SETUID, SETGID]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["/bin/bash", "/opt/rokat/configure-turn-local-route.sh", "serve"]
+    healthcheck:
+      test: ["CMD", "/bin/bash", "/opt/rokat/configure-turn-local-route.sh", "ready"]
+    # Mount the routing script read-only from the server deployment directory.
+    volumes:
+      - type: bind
+        source: ./configure-turn-local-route.sh
+        target: /opt/rokat/configure-turn-local-route.sh
+        read_only: true
+        bind:
+          create_host_path: false

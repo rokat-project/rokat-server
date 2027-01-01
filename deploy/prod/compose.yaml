@@ -1,0 +1,102 @@
+# Choose one input block and the matching TCP port, then run docker compose up -d.
+# SQLite stores the database in the application data volume.
+name: rokat
+services:
+  # Application and shared media ports.
+  rokat-server:
+    image: ghcr.io/rokat-project/rokat-server:latest
+    command: ["--compose"]
+    restart: unless-stopped
+    stop_grace_period: 30s
+    environment:
+      # Caddy: fill in all three values.
+      Rokat__PublicServerUrl: https://chat.example.com  # Required. Public HTTPS address.
+      Rokat__MediaIp: 203.0.113.10                     # Required. Public IPv4 that receives UDP.
+      Rokat__TrustedProxyIp: ""                        # Required. Exact proxy IP seen by Rokat.
+
+      # Noise: replace the three Caddy settings above with this URL.
+      # Rokat__PublicServerUrl: http://203.0.113.10:5080  # Required. Replace the IPv4 once.
+    ports:
+      - "127.0.0.1:5080:8080/tcp"  # Caddy on the Docker host.
+      # - "192.168.1.48:5080:8080/tcp"  # Caddy on another LAN host. Restrict access to that host.
+      # - "5080:8080/tcp"           # Noise only. Use instead of the Caddy line.
+      # Open these UDP ports on the host and forward them through NAT if needed.
+      - "7882:7882/udp"
+      - "3478:3478/udp"
+      - "30000-30049:30000-30049/udp"
+    # Tell the SFU which network is ready, including after a Docker restart.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          curl --noproxy '*' -fs --max-time 2 http://127.0.0.1:8081/health/ready &&
+          readlink /proc/self/ns/net > /run/rokat/ready.tmp &&
+          mv /run/rokat/ready.tmp /run/rokat/ready
+      interval: 5s
+      timeout: 3s
+      start_period: 30s
+      retries: 12
+    volumes:
+      - rokat-data:/data
+      - type: volume
+        source: rokat-runtime
+        target: /run/rokat
+        volume: { nocopy: true }
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # SFU forwards media and runs TURN.
+  rokat-sfu:
+    image: ghcr.io/rokat-project/rokat-sfu:latest
+    entrypoint: ["/app/compose-sfu"]
+    # Optional: uncomment both lines to exceed the host UDP receive limit for SFU and TURN.
+    # user: "0:0"
+    # cap_add: [NET_ADMIN]
+    # Share the server network and restart together.
+    network_mode: service:rokat-server
+    depends_on:
+      rokat-server:
+        condition: service_healthy
+        restart: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    volumes:
+      - type: volume
+        source: rokat-runtime
+        target: /run/rokat
+        read_only: true
+        volume: { nocopy: true }
+    # Rejoin the network if Docker restarts only the server.
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - |
+          if ! curl --noproxy '*' -fs --max-time 1 -o /dev/null http://127.0.0.1:8081/health/live; then
+            if test -s /run/rokat/ready && readlink /proc/self/ns/net | grep -Fvx -f /run/rokat/ready > /dev/null; then
+              kill -TERM 1
+            fi
+            exit 1
+          fi
+          exec curl --noproxy '*' -fs --max-time 1 http://127.0.0.1:5091/health
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+      retries: 6
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  # In-memory settings and credentials shared with the SFU.
+  rokat-runtime:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=64k,mode=1777,nosuid,nodev,noexec
+  # Keep this volume across upgrades. It holds the database, uploads and server keys.
+  rokat-data:

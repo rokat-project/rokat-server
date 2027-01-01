@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="189" height="34" viewBox="0 0 189 34" role="img" aria-labelledby="title">
+  <title id="title">Поддержать Rokat</title>
+  <defs>
+    <linearGradient id="accent" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#B259FF"/>
+      <stop offset=".48" stop-color="#7B61FF"/>
+      <stop offset="1" stop-color="#5CC2FF"/>
+    </linearGradient>
+    <linearGradient id="surface" x2="0" y2="1">
+      <stop stop-color="#1B1C2A"/>
+      <stop offset="1" stop-color="#151923"/>
+    </linearGradient>
+  </defs>
+  <rect x=".5" y=".5" width="188" height="33" rx="6.5" fill="url(#surface)" stroke="url(#accent)"/>
+  <path transform="translate(10 8) scale(.75)" fill="url(#accent)" fill-rule="evenodd"
+        d="M12 22 3.2 13.3C-3.1 6.8 5.2-1.4 11.3 4.4L12 5.1 12.7 4.4C18.8-1.4 27.1 6.8 20.8 13.3Z
+           M7 10a1 1 0 0 1 2 0v2a1 1 0 0 1-2 0Z M11 8a1 1 0 0 1 2 0v6a1 1 0 0 1-2 0Z
+           M15 10a1 1 0 0 1 2 0v2a1 1 0 0 1-2 0Z"/>
+  <text x="96.5" y="22" text-anchor="middle" font-family="'Segoe UI',Arial,sans-serif" font-size="13" font-weight="600" fill="#E8ECF5">Поддержать Rokat</text>
+  <path d="M168 21l8-8m-8 0h8v8" fill="none" stroke="#B6BDD0" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,154 @@
+name: Checks
+on:
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Include long-running and database checks
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      full:
+        required: true
+        type: boolean
+      revision:
+        required: true
+        type: string
+      contracts:
+        required: true
+        type: string
+      tests:
+        required: true
+        type: string
+      catalog:
+        required: false
+        type: string
+        default: ''
+    secrets:
+      ROKAT_CI_READ_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    if: github.repository == 'rokat-project/rokat-server' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    outputs:
+      tests: ${{ steps.pin.outputs.tests }}
+      contracts: ${{ steps.pin.outputs.contracts }}
+    steps:
+      - name: Require the private source token
+        env:
+          TOKEN: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+        run: test -n "$TOKEN"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rokat-project/rokat-tests
+          ref: ${{ inputs.tests || 'master' }}
+          path: rokat-tests
+          token: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+          persist-credentials: false
+      - uses: ./rokat-tests/.github/actions/sources
+        with:
+          product: server
+          revision: ${{ inputs.revision || github.sha }}
+          contracts: ${{ inputs.contracts || 'master' }}
+          read-token: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+
+      - id: pin
+        shell: bash
+        run: |
+          echo "tests=$(git -C rokat-tests rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "contracts=$(git -C rokat-contracts rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  contracts:
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rokat-project/rokat-tests
+          ref: ${{ needs.resolve.outputs.tests }}
+          path: rokat-tests
+          token: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+          persist-credentials: false
+      - uses: ./rokat-tests/.github/actions/sources
+        with:
+          product: contracts
+          revision: ${{ needs.resolve.outputs.contracts }}
+          contracts: ${{ needs.resolve.outputs.contracts }}
+          read-token: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+      - uses: ./rokat-tests/.github/actions/check-contracts
+
+  server:
+    needs: resolve
+    name: ${{ inputs.full && 'Full tests' || 'Fast tests' }}
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rokat-project/rokat-tests
+          ref: ${{ needs.resolve.outputs.tests }}
+          path: rokat-tests
+          token: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+          persist-credentials: false
+      - uses: ./rokat-tests/.github/actions/sources
+        with:
+          product: server
+          revision: ${{ inputs.revision || github.sha }}
+          contracts: ${{ needs.resolve.outputs.contracts }}
+          read-token: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.3'
+          cache: false # Keep private test objects out of shared Actions caches.
+
+      - name: Build server from the selected source revisions
+        working-directory: rokat-server
+        run: |
+          dotnet restore Rokat.Server.slnx --locked-mode
+          dotnet build Rokat.Server.slnx --configuration Release --no-restore
+          dotnet restore src/Rokat.Sfu/Rokat.Sfu.csproj --locked-mode -r linux-x64 -p:ROKAT_NATIVE_AOT=true
+
+      - name: Run unit, integration and SFU tests without MariaDB
+        working-directory: rokat-tests/tests/server
+        env:
+          FULL: ${{ inputs.full }}
+        run: |
+          query='/[(Suite!=Full)&(Suite!=MariaDB)]'
+          if [[ $FULL == true ]]; then query='/[Suite!=MariaDB]'; fi
+          dotnet restore Rokat.Server.Tests.slnx --locked-mode
+          dotnet test --solution Rokat.Server.Tests.slnx --configuration Release --no-restore --fail-skips on --filter-query "$query"
+
+      - name: Check explicit LAN server endpoint scopes
+        working-directory: rokat-tests/tests/server
+        shell: bash
+        run: |
+          for cidr in '192.168.50.0/24' 'true' '192.168.50.20/24'; do
+            ROKAT_LAN_DEBUG_CIDR="$cidr" dotnet test --project Rokat.Server.UnitTests/Rokat.Server.UnitTests.csproj --configuration Release --no-build --no-restore --fail-skips on --filter-class '*.LanDebugEndpointTests'
+          done
+          ROKAT_LAN_DEBUG_CIDR='192.168.50.0/24' dotnet test --project Rokat.Server.IntegrationTests/Rokat.Server.IntegrationTests.csproj --configuration Release --no-build --no-restore --fail-skips on --filter-method '*.Scoped_LAN_origin_uses_protected_HTTP_and_websocket_and_rejects_wrong_identity'
+
+      - name: Test Pion SFU
+        shell: pwsh
+        run: ./rokat-tests/tests/Test-Pion.ps1 -Component server
+
+      - name: Test deployment scripts
+        working-directory: rokat-tests/tests/server
+        run: |
+          python3 -m unittest discover -s deployment -p 'test_*.py'
+          bash deployment/deployment-compose-update.sh
+          bash deployment/deployment-proxmox-releases.sh
+          bash deployment/deployment-proxmox-sfu-start.sh
+          bash deployment/deployment-sfu-coreclr.sh
+          bash deployment/deployment-tls-proxy.sh
+          bash deployment/deployment-turn-config.sh
+          sudo -n bash deployment/deployment-turn-route.sh
+
+      - name: Run the MariaDB suite against an isolated database
+        if: inputs.full
+        run: bash rokat-tests/tests/server/run-mariadb.sh

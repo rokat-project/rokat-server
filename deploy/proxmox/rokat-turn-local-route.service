@@ -1,0 +1,13 @@
+[Unit]
+Description=Rokat TURN local relay route
+PartOf=rokat-sfu.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/rokat/sfu.env
+UnsetEnvironment=LD_LIBRARY_PATH ROKAT_SFU_TOKEN ROKAT_SFU_TURN_SECRET
+ExecStart=/bin/bash /etc/rokat/configure-turn-local-route.sh apply
+ExecStop=/bin/bash /etc/rokat/configure-turn-local-route.sh clear
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true

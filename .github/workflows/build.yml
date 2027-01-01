@@ -1,0 +1,39 @@
+name: Build Server
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: rokat-server
+          persist-credentials: false
+      - uses: rokat-project/rokat-contracts/.github/actions/source@master
+        if: github.event.repository.private
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: ${{ !github.event.repository.private }}
+        with:
+          repository: rokat-project/rokat-contracts
+          path: rokat-contracts
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73
+        with:
+          global-json-file: rokat-server/global.json
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: rokat-contracts/src/Rokat.Contracts/Native/Noise/go.sum
+      - name: Build from source
+        working-directory: rokat-server
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore Rokat.Server.slnx --locked-mode
+          dotnet build Rokat.Server.slnx -c Release --no-restore

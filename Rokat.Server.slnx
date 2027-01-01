@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Rokat.Application/Rokat.Application.csproj"/>
+    <Project Path="src/Rokat.Domain/Rokat.Domain.csproj"/>
+    <Project Path="src/Rokat.Infrastructure/Rokat.Infrastructure.csproj"/>
+    <Project Path="src/Rokat.Server/Rokat.Server.csproj"/>
+    <Project Path="src/Rokat.Sfu/Rokat.Sfu.csproj"/>
+  </Folder>
+</Solution>

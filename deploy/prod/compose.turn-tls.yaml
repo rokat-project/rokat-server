@@ -1,0 +1,28 @@
+# Add TURN over TLS alongside the UDP listener in either base file.
+services:
+  rokat-server:
+    # Expose the configured TCP port on the media interface.
+    ports:
+      - "5349:5349/tcp"
+    environment:
+      # Advertise TURN over TLS on the public domain in addition to UDP.
+      ROKAT_TURN_TLS_PORT: "5349"
+      # Required for Noise or a separate proxy host. Point this name at the TURN server.
+      # ROKAT_TURN_TLS_HOST: turn.example.com
+
+  rokat-sfu:
+    # Change this value when replacing the certificate or key.
+    labels:
+      rokat.sfu.turn-tls-sha256: manual
+    environment:
+      ROKAT_SFU_TURN_TLS_ADDR: "0.0.0.0:5349"
+      ROKAT_SFU_TURN_TLS_CERT_FILE: /etc/rokat/turn-tls/cert.pem
+      ROKAT_SFU_TURN_TLS_KEY_FILE: /etc/rokat/turn-tls/key.pem
+    # Required. Put cert.pem and key.pem in ./turn-tls and allow UID 1654 to read them.
+    volumes:
+      - type: bind
+        source: ./turn-tls
+        target: /etc/rokat/turn-tls
+        read_only: true
+        bind:
+          create_host_path: false

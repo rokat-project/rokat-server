@@ -1,0 +1,8 @@
+# Keep text consistent with .editorconfig on every platform.
+* text=auto eol=lf
+
+# Linux deployment scripts must retain LF after checkout.
+*.sh text eol=lf
+
+# Preserve the consolidated upstream texts and their original whitespace.
+/LICENSE -text -whitespace

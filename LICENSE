@@ -1,0 +1,104 @@
+Rokat Custom License for the Client and Server
+
+Copyright (c) 2026 xrAlex
+Website: https://rokat.net
+Licensing and permission requests: rokat.project@gmail.com
+
+1. Scope
+
+In this license, "Rokat" means the Rokat client and server. Rokat is
+source-available software.
+
+The copyright holder, xrAlex, grants rights to Rokat's own code under the
+terms below. These terms apply to the source code and its compiled forms,
+including Rokat's own code included in builds and derivative versions.
+
+2. Permitted Use
+
+Subject to these terms, you may obtain, study, copy, build, and run Rokat
+free of charge. You may also distribute unmodified copies of Rokat's own
+code and unmodified Rokat builds free of charge, provided that you retain
+this license and the attribution notices.
+
+Use of the application for internal workplace communication within
+commercial organizations is permitted.
+
+Paid hosting of Rokat is permitted, including hosting, running, and
+maintaining Rokat instances and providing access to them for a fee.
+You may also charge for installing, configuring, maintaining, and supporting
+Rokat on behalf of others. These fees must be for hosting or services,
+not for the sale of copies of Rokat's code or builds.
+These permissions do not waive the conditions governing publication and
+distribution of modified versions.
+
+3. Local Modifications, Contributions, and Derivative Versions
+
+Local code modifications for your own use are permitted without separate
+approval. You may use them in your own Rokat instances, including when
+providing the paid hosting permitted by this license.
+
+You may create unmodified public forks. You may also create and publish
+changes in a fork of the official Rokat repository solely to propose
+contributions to the official project, including through pull requests,
+without separate permission. This contribution permission does not
+authorize distributing modified builds or publishing a modified version
+as an independent project.
+
+Except for the contribution permission above, publication and distribution
+of modified code, modified builds, and derivative versions require prior
+explicit permission from the copyright holder, xrAlex. Submitting a
+request, receiving no response, or receiving no objection does not
+constitute permission.
+
+Running a Rokat instance and providing remote access to it do not, by
+themselves, constitute distribution of code or a build. Providing a modified
+client or server build to others constitutes distribution and requires the
+permission described above.
+
+4. Restrictions on Sale and Incorporation
+
+Selling or charging for copies of Rokat's own code, Rokat builds, or forks
+of Rokat, and incorporating Rokat's own code into other commercial products,
+are prohibited. The permitted use within commercial organizations and
+the paid hosting and services described in Section 2 are not prohibited
+by this restriction.
+
+You may develop, distribute, and sell independently created bots, webhook
+integrations, and other applications that interact with Rokat through its
+interfaces, provided that they do not incorporate Rokat's own code.
+Separate permission under this license is not required for such independent
+integrations. This does not authorize selling or distributing copies of
+Rokat in violation of the other terms of this license.
+
+5. Preservation of Attribution and Use of the Rokat Brand
+
+When copying, publishing, or distributing under this license or an explicit
+permission, you must retain the notice "Copyright (c) 2026 xrAlex", the
+attribution notices for the original Rokat code, and the text of this
+license. Modified versions must identify the changes made and must not be
+represented as an official unmodified release by xrAlex.
+
+Authors of modifications may add attribution for their own contributions
+while retaining the attribution notices for the original Rokat code.
+
+You may use the name Rokat to truthfully describe that a server, service,
+or integration uses or works with Rokat. You must not use the Rokat name,
+logo, or other branding in a way that falsely implies that an independent
+server, service, integration, or modified version is an official Rokat
+offering, endorsed by xrAlex, or affiliated with the official project.
+
+6. Disclaimer of Warranty and Liability
+
+To the extent permitted by applicable law, Rokat is provided "as is",
+without warranties. To the extent permitted by applicable law, the copyright
+holder is not liable for damages arising from the use of Rokat.
+
+7. Additional Permissions
+
+Rights not expressly granted by this license or applicable law are reserved
+by the copyright holder. Additional permissions may be granted separately
+and explicitly by xrAlex.
+
+Except as expressly permitted in Section 3, publication and distribution
+of modified versions are not permitted until explicit permission has
+been obtained.

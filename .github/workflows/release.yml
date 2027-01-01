@@ -1,0 +1,276 @@
+name: Release
+run-name: server · ${{ inputs.channel || 'Nightly' }}
+on:
+  schedule:
+    - cron: '15 0 * * *' # 03:15 Moscow
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel
+        type: choice
+        required: true
+        options: [Nightly, RC, Stable]
+        default: RC
+      bump:
+        description: Version increment for RC
+        type: choice
+        default: Auto
+        options: [Auto, Patch, Minor, Major, Custom]
+      custom_version:
+        description: Custom RC version only
+        type: string
+      candidate:
+        description: Stable only, e.g. 1.0.0-rc.1
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rokat-${{ (github.event_name == 'schedule' || inputs.channel == 'Nightly') && 'nightly' || 'release' }}
+  cancel-in-progress: false
+
+env:
+  CHANNEL: ${{ inputs.channel || 'Nightly' }}
+  ROKAT_PRODUCT_REPOSITORY: ${{ github.repository }}
+  ROKAT_RELEASE_ENABLED: ${{ vars.ROKAT_RELEASE_ENABLED }}
+  ROKAT_RELEASE_PUBLIC_KEYS: ${{ vars.ROKAT_RELEASE_PUBLIC_KEYS }}
+  ARTIFACT: rokat-server-${{ inputs.channel || 'Nightly' }}-${{ github.run_id }}
+
+jobs:
+  plan:
+    if: >-
+      github.repository == 'rokat-project/rokat-server' && github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (vars.ROKAT_NIGHTLY_ENABLED == 'true' && vars.ROKAT_RELEASE_ENABLED == 'true'))
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      version: ${{ steps.plan.outputs.version }}
+      candidate: ${{ steps.plan.outputs.candidate }}
+      revision: ${{ steps.plan.outputs.revision }}
+      contracts: ${{ steps.plan.outputs.contracts }}
+      tests: ${{ steps.snapshot.outputs.tests }}
+      catalog: ${{ steps.snapshot.outputs.catalog }}
+    steps:
+      - name: Require enabled publication and configured keys
+        env:
+          READ_TOKEN: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+        run: |
+          [[ $ROKAT_RELEASE_ENABLED == true && -n $ROKAT_RELEASE_PUBLIC_KEYS && -n $READ_TOKEN ]] ||
+            { echo 'Release disabled or incomplete. Run Checks to validate without publication.'; exit 1; }
+      - name: Require the signing key before promotion
+        if: env.CHANNEL == 'Stable'
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.ROKAT_RELEASE_SIGNING_KEY != '' }}
+        run: test "$HAS_SIGNING_KEY" = true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rokat-project/rokat-tests
+          path: rokat-tests
+          ref: refs/heads/master
+          token: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            scripts
+            tools
+      - name: Read the last successful scheduled inputs
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?branch=master&event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].id // empty')
+          if [[ -n $last ]]; then
+            gh run download "$last" --repo "$GITHUB_REPOSITORY" -n source-plan -D "$RUNNER_TEMP/previous" ||
+              echo 'No prior snapshot available. Building the server.'
+          fi
+      - id: snapshot
+        name: Freeze source commits
+        env:
+          GH_TOKEN: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+        run: |
+          tests_sha=$(git -C rokat-tests rev-parse HEAD)
+          TESTS_SHA="$tests_sha" python3 rokat-tests/scripts/release-sources.py
+          echo "TESTS_SHA=$tests_sha" >> "$GITHUB_ENV"
+          echo "tests=$tests_sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: source-plan
+          path: ${{ runner.temp }}/sources.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.snapshot.outputs.skip == 'false'
+        with:
+          ref: ${{ github.sha }}
+          path: rokat-server
+          fetch-depth: 0
+          persist-credentials: ${{ env.CHANNEL == 'RC' }}
+      - name: Check embedded server release keys
+        if: steps.snapshot.outputs.skip == 'false'
+        run: python3 rokat-tests/scripts/server/embed-release-keys.py validate --channel "$CHANNEL"
+      - id: plan
+        if: steps.snapshot.outputs.skip == 'false'
+        uses: ./rokat-tests/.github/actions/plan
+        env:
+          BUMP: ${{ inputs.bump || 'Auto' }}
+          CUSTOM_VERSION: ${{ inputs.custom_version }}
+          CANDIDATE: ${{ inputs.candidate }}
+          PRODUCT_SHA: ${{ github.sha }}
+          CONTRACTS_SHA: ${{ steps.snapshot.outputs.contracts }}
+          CATALOG_SHA: ${{ steps.snapshot.outputs.catalog }}
+      - name: Record the exact build inputs
+        if: steps.plan.outputs.revision != ''
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          CANDIDATE: ${{ steps.plan.outputs.candidate }}
+          REVISION: ${{ steps.plan.outputs.revision }}
+          CONTRACTS_SHA: ${{ steps.plan.outputs.contracts }}
+          CATALOG_SHA: ${{ steps.snapshot.outputs.catalog }}
+        run: |
+          jq -n '{product: "server", version: env.VERSION, channel: env.CHANNEL, candidate: env.CANDIDATE,
+            revision: env.REVISION, contracts: env.CONTRACTS_SHA, catalog: env.CATALOG_SHA, tests: env.TESTS_SHA}' > "$RUNNER_TEMP/build-info.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: steps.plan.outputs.revision != ''
+        with:
+          name: build-info-server
+          path: ${{ runner.temp }}/build-info.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+  tests:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    uses: ./.github/workflows/checks.yml
+    with:
+      revision: ${{ needs.plan.outputs.revision }}
+      contracts: ${{ needs.plan.outputs.contracts }}
+      tests: ${{ needs.plan.outputs.tests }}
+      catalog: ${{ needs.plan.outputs.catalog }}
+      full: true
+    secrets:
+      ROKAT_CI_READ_TOKEN: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+
+  build:
+    needs: [plan, tests]
+    if: needs.plan.outputs.build == 'true' && needs.tests.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ROKAT_CONTRACTS_REVISION: ${{ needs.plan.outputs.contracts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rokat-project/rokat-tests
+          path: rokat-tests
+          ref: ${{ needs.plan.outputs.tests }}
+          token: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            scripts
+            tools
+      - uses: ./rokat-tests/.github/actions/sources
+        with:
+          product: server
+          revision: ${{ needs.plan.outputs.revision }}
+          contracts: ${{ needs.plan.outputs.contracts }}
+          read-token: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+      - uses: ./rokat-tests/.github/actions/package-server
+        with:
+          version: ${{ needs.plan.outputs.version }}
+          candidate: ${{ needs.plan.outputs.candidate }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
+
+  release:
+    needs: [plan, tests, build]
+    if: >-
+      !cancelled() && needs.plan.result == 'success' &&
+      ((inputs.channel == 'RC' && needs.plan.outputs.build == 'true' &&
+        needs.tests.result == 'success' && needs.build.result == 'success') ||
+       (inputs.channel == 'Stable' && needs.plan.outputs.build == 'false' &&
+        needs.tests.result == 'skipped' && needs.build.result == 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+      statuses: write
+      packages: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      CANDIDATE: ${{ needs.plan.outputs.candidate }}
+      RELEASE_SHA: ${{ needs.plan.outputs.revision }}
+      CONTRACTS_SHA: ${{ needs.plan.outputs.contracts }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: rokat-project/rokat-tests
+          path: rokat-tests
+          ref: ${{ needs.plan.outputs.tests }}
+          token: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github
+            scripts
+            tools
+      - uses: ./rokat-tests/.github/actions/sources
+        with:
+          product: server
+          revision: ${{ needs.plan.outputs.revision }}
+          contracts: ${{ needs.plan.outputs.contracts }}
+          read-token: ${{ secrets.ROKAT_CI_READ_TOKEN }}
+          history: 'true'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        if: inputs.channel == 'RC'
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/packages
+      - name: Download the original candidate and verify the asset hashes
+        if: inputs.channel == 'Stable'
+        uses: ./rokat-tests/.github/actions/download-candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - name: Publish an RC or verify the existing assets and status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: bash rokat-tests/scripts/Publish-Candidate.sh
+      - name: Sign and promote the verified Stable release
+        if: inputs.channel == 'Stable'
+        id: promotion
+        uses: ./rokat-tests/.github/actions/promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+        with:
+          signing-key: ${{ secrets.ROKAT_RELEASE_SIGNING_KEY }}
+      - name: Confirm GitHub Latest and the signed website pointer
+        if: inputs.channel == 'Stable'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GHCR_TOKEN: ${{ github.token }}
+          VERIFIER: ${{ steps.promotion.outputs.verifier }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/packages"
+          if [[ $ROKAT_PRODUCT_REPOSITORY == rokat-project/rokat-server ]]; then
+            bash "$GITHUB_WORKSPACE/rokat-tests/scripts/server/publish-images.sh" final
+            bash "$GITHUB_WORKSPACE/rokat-tests/scripts/server/publish-images.sh" latest
+          fi
+          gh api "repos/$ROKAT_PRODUCT_REPOSITORY/releases/latest" > "$RUNNER_TEMP/latest.json"
+          dotnet "$VERIFIER" check "${ROKAT_PRODUCT_REPOSITORY#*/}" "$RUNNER_TEMP/latest.json" "$RUNNER_TEMP/rokat-release.json"

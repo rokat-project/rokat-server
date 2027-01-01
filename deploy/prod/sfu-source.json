@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "name": "Rokat SFU",
+  "branch": "master",
+  "revision": "HEAD",
+  "image": "rokat-sfu:local",
+  "platform": "linux/amd64",
+  "transport": "pion-webrtc"
+}

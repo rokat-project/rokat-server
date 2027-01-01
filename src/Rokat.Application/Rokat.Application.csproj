@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="../Rokat.Domain/Rokat.Domain.csproj"/>
+    <ProjectReference Include="$(RokatContractsRoot)/src/Rokat.Contracts/Rokat.Contracts.csproj" />
+    <PackageReference Include="Markdig"/>
+  </ItemGroup>
+</Project>

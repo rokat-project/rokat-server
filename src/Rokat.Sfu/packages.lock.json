@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "dependencies": {
+    "net11.0": {
+      "rokat.contracts": {
+        "type": "Project"
+      }
+    },
+    "net11.0/linux-x64": {}
+  }
+}

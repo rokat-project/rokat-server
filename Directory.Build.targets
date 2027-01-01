@@ -1,0 +1,3 @@
+<Project>
+  <Import Project="$(RokatContractsRoot)/src/Rokat.Contracts/Build/Rokat.Contracts.targets" />
+</Project>
